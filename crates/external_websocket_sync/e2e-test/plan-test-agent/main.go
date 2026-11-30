@@ -194,13 +194,9 @@ func handle(req request) {
 			respond(req.ID, map[string]interface{}{"outcome": "promptRequired", "reason": "noRunningTurn"})
 			return
 		}
-		// Answer first: a real agent's reply to the steer takes at least one
-		// model round-trip, so the host always sees `injected` before output.
+		// Reply first, then publish immediately to exercise the host's response/update race.
 		respond(req.ID, map[string]interface{}{"outcome": "injected"})
-		go func() {
-			time.Sleep(50 * time.Millisecond)
-			steer <- text
-		}()
+		steer <- text
 	case "session/cancel":
 		sessionID := stringParam(req.Params, "sessionId", "")
 		cancelMu.Lock()

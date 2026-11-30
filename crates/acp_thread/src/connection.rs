@@ -336,6 +336,7 @@ pub enum SteerOutcome {
 
 pub trait AgentSessionSteer {
     fn run(&self, prompt: Vec<acp::ContentBlock>, cx: &mut App) -> Task<Result<SteerOutcome>>;
+    fn flush_updates(&self, cx: &mut App) -> Task<()>;
 }
 
 pub trait AgentSessionRetry {

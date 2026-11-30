@@ -402,6 +402,33 @@ where
     handler: fn(Notif, &mut AsyncApp, &ClientContext),
 }
 
+struct ReleaseSteerForegroundWork {
+    session_id: acp::SessionId,
+    release: watch::Sender<()>,
+}
+
+impl ForegroundWorkItem for ReleaseSteerForegroundWork {
+    fn run(mut self: Box<Self>, cx: &mut AsyncApp, ctx: &ClientContext) {
+        let updates = ctx
+            .sessions
+            .borrow_mut()
+            .get_mut(&self.session_id)
+            .and_then(|session| session.pending_steer_updates.take())
+            .unwrap_or_default();
+        for update in updates {
+            handle_session_notification(update, cx, ctx);
+        }
+        if let Some(session) = ctx.sessions.borrow_mut().get_mut(&self.session_id) {
+            session.steer_released = None;
+        }
+        self.release.send(()).ok();
+    }
+
+    fn reject(mut self: Box<Self>) {
+        self.release.send(()).ok();
+    }
+}
+
 impl<Notif> ForegroundWorkItem for NotificationForegroundWork<Notif>
 where
     Notif: Send + 'static,
@@ -457,6 +484,28 @@ fn enqueue_notification<Notif>(
 struct AcpSessionSteer {
     session_id: acp::SessionId,
     connection: ConnectionTo<Agent>,
+    sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
+    dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
+    release: RefCell<Option<watch::Sender<()>>>,
+}
+
+impl AcpSessionSteer {
+    fn queue_update_flush(&self) -> Option<watch::Receiver<()>> {
+        let release = self.release.borrow_mut().take()?;
+        let completed = release.receiver();
+        let work: ForegroundWork = Box::new(ReleaseSteerForegroundWork {
+            session_id: self.session_id.clone(),
+            release,
+        });
+        if let Err(error) = self.dispatch_tx.unbounded_send(work) {
+            if let Some(session) = self.sessions.borrow_mut().get_mut(&self.session_id) {
+                session.pending_steer_updates = None;
+                session.steer_released = None;
+            }
+            error.into_inner().reject();
+        }
+        Some(completed)
+    }
 }
 
 impl acp_thread::AgentSessionSteer for AcpSessionSteer {
@@ -465,6 +514,12 @@ impl acp_thread::AgentSessionSteer for AcpSessionSteer {
         prompt: Vec<acp::ContentBlock>,
         cx: &mut App,
     ) -> Task<Result<acp_thread::SteerOutcome>> {
+        let (release, released) = watch::channel(());
+        *self.release.borrow_mut() = Some(release);
+        if let Some(session) = self.sessions.borrow_mut().get_mut(&self.session_id) {
+            session.pending_steer_updates = Some(Vec::new());
+            session.steer_released = Some(released);
+        }
         // `promptRequired`: an idle session must not start a detached turn
         // behind the host's back — the host owns that prompt's lifecycle.
         let meta = acp::Meta::from_iter([(
@@ -486,6 +541,22 @@ impl acp_thread::AgentSessionSteer for AcpSessionSteer {
             }
         })
     }
+
+    fn flush_updates(&self, cx: &mut App) -> Task<()> {
+        let Some(completed) = self.queue_update_flush() else {
+            return Task::ready(());
+        };
+        cx.foreground_executor().spawn(async move {
+            let mut completed = completed;
+            completed.changed().await.ok();
+        })
+    }
+}
+
+impl Drop for AcpSessionSteer {
+    fn drop(&mut self) {
+        self.queue_update_flush();
+    }
 }
 
 pub struct AcpConnection {
@@ -493,6 +564,7 @@ pub struct AcpConnection {
     telemetry_id: SharedString,
     agent_version: Option<SharedString>,
     connection: ConnectionTo<Agent>,
+    dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
     sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
     pending_sessions: Rc<RefCell<HashMap<acp::SessionId, PendingAcpSession>>>,
     auth_methods: Vec<acp::AuthMethod>,
@@ -626,6 +698,8 @@ pub struct AcpSession {
     suppress_abort_err: bool,
     session_modes: Option<Rc<RefCell<acp::SessionModeState>>>,
     config_options: Option<ConfigOptions>,
+    pending_steer_updates: Option<Vec<acp::SessionNotification>>,
+    steer_released: Option<watch::Receiver<()>>,
     ref_count: usize,
 }
 
@@ -1272,6 +1346,7 @@ impl AcpConnection {
             auth_methods,
             agent_server_store,
             connection,
+            dispatch_tx,
             telemetry_id,
             agent_version,
             sessions,
@@ -1299,6 +1374,7 @@ impl AcpConnection {
     #[cfg(any(test, feature = "test-support"))]
     fn new_for_test(
         connection: ConnectionTo<Agent>,
+        dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
         sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
         agent_capabilities: acp::AgentCapabilities,
         request_elicitations: Entity<ElicitationStore>,
@@ -1316,6 +1392,7 @@ impl AcpConnection {
             telemetry_id: "test".into(),
             agent_version: None,
             connection,
+            dispatch_tx,
             sessions,
             pending_sessions: Rc::new(RefCell::new(HashMap::default())),
             auth_methods: vec![],
@@ -1433,6 +1510,8 @@ impl AcpConnection {
                             suppress_abort_err: false,
                             session_modes: None,
                             config_options: None,
+                            pending_steer_updates: None,
+                            steer_released: None,
                             ref_count: 1,
                         },
                     );
@@ -1908,6 +1987,8 @@ impl AgentConnection for AcpConnection {
                     suppress_abort_err: false,
                     session_modes: modes,
                     config_options: config_options.map(ConfigOptions::new),
+                    pending_steer_updates: None,
+                    steer_released: None,
                     ref_count: 1,
                 },
             );
@@ -2194,6 +2275,13 @@ impl AgentConnection for AcpConnection {
         let session_id = params.session_id.clone();
         cx.foreground_executor().spawn(async move {
             let result = conn.send_request(params).block_task().await;
+            let steer_released = sessions
+                .borrow()
+                .get(&session_id)
+                .and_then(|session| session.steer_released.clone());
+            if let Some(mut steer_released) = steer_released {
+                steer_released.changed().await.ok();
+            }
 
             let mut suppress_abort_err = false;
 
@@ -2263,6 +2351,9 @@ impl AgentConnection for AcpConnection {
         Some(Rc::new(AcpSessionSteer {
             session_id: session_id.clone(),
             connection: self.connection.clone(),
+            sessions: self.sessions.clone(),
+            dispatch_tx: self.dispatch_tx.clone(),
+            release: RefCell::new(None),
         }))
     }
 
@@ -2846,6 +2937,7 @@ pub mod test_support {
         let connection = cx.update(|cx| {
             AcpConnection::new_for_test(
                 client_conn,
+                dispatch_tx,
                 sessions,
                 agent_capabilities,
                 request_elicitations,
@@ -3998,6 +4090,7 @@ mod tests {
             let request_elicitations = cx.new(|_| ElicitationStore::default());
             AcpConnection::new_for_test(
                 client_conn,
+                dispatch_tx,
                 sessions,
                 acp::AgentCapabilities::default(),
                 request_elicitations,
@@ -4299,6 +4392,7 @@ mod tests {
         let connection = cx.update(|cx| {
             AcpConnection::new_for_test(
                 client_conn,
+                dispatch_tx,
                 sessions,
                 agent_capabilities,
                 request_elicitations,
@@ -5440,6 +5534,13 @@ fn handle_session_notification(
     cx: &mut AsyncApp,
     ctx: &ClientContext,
 ) {
+    if let Some(session) = ctx.sessions.borrow_mut().get_mut(&notification.session_id)
+        && let Some(updates) = session.pending_steer_updates.as_mut()
+    {
+        updates.push(notification);
+        return;
+    }
+
     // Extract everything we need from the session while briefly borrowing.
     let (thread, session_modes, config_opts_data) = {
         let sessions = ctx.sessions.borrow();
