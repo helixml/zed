@@ -2182,14 +2182,12 @@ async fn steer_thread(request: crate::SteerThreadRequest, cx: &mut gpui::AsyncAp
                         request.request_id,
                         request.acp_thread_id
                     );
+                    let flush = cx.update(|cx| steer.flush_updates(cx));
+                    flush.await;
                     drop(guard);
                     send_follow_up(request);
                 }
                 Ok(acp_thread::SteerOutcome::Injected) => {
-                    // Output the agent streams between acknowledging and
-                    // record_steered_entry below still lands in the
-                    // steered-from turn. Agents acknowledge before producing
-                    // output, so at most a few tokens are misattributed.
                     log::info!(
                         "🧭 [STEER] Injected {} into running turn on thread {}",
                         request.request_id,
@@ -2203,6 +2201,8 @@ async fn steer_thread(request: crate::SteerThreadRequest, cx: &mut gpui::AsyncAp
                     cx.update(|cx| {
                         record_steered_entry(&thread, &request, cx);
                     });
+                    let flush = cx.update(|cx| steer.flush_updates(cx));
+                    flush.await;
                 }
                 Ok(acp_thread::SteerOutcome::NoRunningTurn) => {
                     log::info!(
@@ -2210,6 +2210,8 @@ async fn steer_thread(request: crate::SteerThreadRequest, cx: &mut gpui::AsyncAp
                         request.acp_thread_id,
                         request.request_id
                     );
+                    let flush = cx.update(|cx| steer.flush_updates(cx));
+                    flush.await;
                     drop(guard);
                     send_follow_up(request);
                 }
@@ -2218,6 +2220,8 @@ async fn steer_thread(request: crate::SteerThreadRequest, cx: &mut gpui::AsyncAp
                         "🧭 [STEER] Steering {} failed ({error:#}); delivering as a follow-up",
                         request.request_id
                     );
+                    let flush = cx.update(|cx| steer.flush_updates(cx));
+                    flush.await;
                     drop(guard);
                     send_follow_up(request);
                 }
