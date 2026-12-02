@@ -125,6 +125,8 @@ pub const MIN_COMPACTION_CONTEXT_WINDOW: u64 = 80_000;
 
 // Using the heuristic that 1 token is about 4 bytes, keep the last 80K bytes of user-message content (~20k tokens).
 const COMPACTION_RETAINED_USER_MESSAGES_BYTE_BUDGET: usize = 80_000;
+const TOOL_RESULT_TRUNCATION_NOTICE: &str =
+    "\n\n[Tool result truncated. Full result remains in the transcript.]";
 
 /// Returned when a turn is attempted but no language model has been selected.
 #[derive(Debug)]
@@ -715,6 +717,107 @@ impl AgentMessage {
         }
         messages
     }
+}
+
+fn tool_result_text_byte_budget(model: &dyn LanguageModel) -> usize {
+    let max_input_tokens = model
+        .max_token_count()
+        .saturating_sub(model.max_output_tokens().unwrap_or(0));
+    // shortcut: bytes conservatively reserve half the input window, use model tokenizer counts when available
+    usize::try_from(max_input_tokens / 2).unwrap_or(usize::MAX)
+}
+
+fn tool_result_text_bytes(tool_result: &LanguageModelToolResult) -> usize {
+    tool_result
+        .content
+        .iter()
+        .filter_map(LanguageModelToolResultContent::to_str)
+        .fold(0, |total, text| total.saturating_add(text.len()))
+}
+
+fn truncate_tool_result_text(
+    tool_result: &mut LanguageModelToolResult,
+    byte_budget: usize,
+    notice: &'static str,
+) {
+    let mut remaining = byte_budget;
+    let mut content = Vec::with_capacity(tool_result.content.len() + 1);
+    for part in &tool_result.content {
+        match part {
+            LanguageModelToolResultContent::Text(text) if remaining > 0 => {
+                let end = text.floor_char_boundary(remaining.min(text.len()));
+                if end > 0 {
+                    content.push(LanguageModelToolResultContent::Text(Arc::from(
+                        &text[..end],
+                    )));
+                    remaining -= end;
+                }
+                if end < text.len() {
+                    remaining = 0;
+                }
+            }
+            LanguageModelToolResultContent::Text(_) => {}
+            LanguageModelToolResultContent::Image(image) => {
+                content.push(LanguageModelToolResultContent::Image(image.clone()));
+            }
+        }
+    }
+    content.push(LanguageModelToolResultContent::Text(Arc::from(notice)));
+    tool_result.content = content;
+}
+
+fn truncate_tool_results_for_model(
+    messages: &mut [LanguageModelRequestMessage],
+    model: &dyn LanguageModel,
+) -> std::result::Result<(), LanguageModelCompletionError> {
+    let byte_budget = tool_result_text_byte_budget(model);
+    let total_text_bytes = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            MessageContent::ToolResult(tool_result) => Some(tool_result_text_bytes(tool_result)),
+            _ => None,
+        })
+        .filter(|text_bytes| *text_bytes > 0)
+        .fold(0usize, usize::saturating_add);
+    if total_text_bytes <= byte_budget {
+        return Ok(());
+    }
+
+    let notice = TOOL_RESULT_TRUNCATION_NOTICE;
+    let reserved_bytes = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            MessageContent::ToolResult(tool_result) => Some(tool_result_text_bytes(tool_result)),
+            _ => None,
+        })
+        .map(|text_bytes| text_bytes.min(notice.len()))
+        .fold(0usize, usize::saturating_add);
+    if reserved_bytes > byte_budget {
+        return Err(LanguageModelCompletionError::PromptTooLarge { tokens: None });
+    }
+    let mut remaining = byte_budget - reserved_bytes;
+    for message in messages.iter_mut().rev() {
+        for content in message.content.iter_mut().rev() {
+            let MessageContent::ToolResult(tool_result) = content else {
+                continue;
+            };
+            let text_bytes = tool_result_text_bytes(tool_result);
+            if text_bytes == 0 {
+                continue;
+            }
+            remaining += text_bytes.min(notice.len());
+            if text_bytes <= remaining {
+                remaining -= text_bytes;
+            } else {
+                remaining -= notice.len();
+                truncate_tool_result_text(tool_result, remaining, notice);
+                remaining = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2812,7 +2915,8 @@ impl Thread {
                     .or_else(|| this.model().cloned())
                     .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
                 this.refresh_turn_tools(cx);
-                let request = this.build_completion_request(intent, cx)?;
+                let mut request = this.build_completion_request(intent, cx)?;
+                truncate_tool_results_for_model(&mut request.messages, model.as_ref())?;
                 this.current_request_token_usage = TokenUsage::default();
                 anyhow::Ok((model, request))
             })??;
@@ -3137,11 +3241,12 @@ impl Thread {
         event_stream: &ThreadEventStream,
         mut cancellation_rx: watch::Receiver<bool>,
         model: Arc<dyn LanguageModel>,
-        request: LanguageModelRequest,
+        mut request: LanguageModelRequest,
         insertion: CompactionInsertion,
         cx: &mut AsyncApp,
     ) -> Result<ControlFlow<()>> {
         log::debug!("Running compaction");
+        truncate_tool_results_for_model(&mut request.messages, model.as_ref())?;
         let compaction_id = acp_thread::ContextCompactionId(Uuid::new_v4().to_string().into());
         event_stream.send_context_compaction(
             compaction_id.clone(),
@@ -3838,6 +3943,7 @@ impl Thread {
         let task = cx
             .spawn(async move |this, cx| {
                 let mut summary = String::new();
+                truncate_tool_results_for_model(&mut request.messages, model.as_ref()).log_err()?;
                 let mut messages = model.stream_completion(request, cx).await.log_err()?;
                 while let Some(event) = messages.next().await {
                     let event = event.log_err()?;
@@ -4903,10 +5009,11 @@ pub fn build_thread_title_request(
 
 pub async fn stream_thread_title(
     model: Arc<dyn LanguageModel>,
-    request: LanguageModelRequest,
+    mut request: LanguageModelRequest,
     cx: &AsyncApp,
 ) -> Result<String> {
     let mut title = String::new();
+    truncate_tool_results_for_model(&mut request.messages, model.as_ref())?;
     let mut events = model.stream_completion(request, cx).await?;
     while let Some(event) = events.next().await {
         let LanguageModelCompletionEvent::Text(text) = event? else {
@@ -6859,6 +6966,207 @@ mod tests {
         );
     }
 
+    fn tool_message(id: &str, text: String) -> Arc<Message> {
+        let tool_use_id = LanguageModelToolUseId::from(id);
+        let mut tool_results = IndexMap::default();
+        tool_results.insert(
+            tool_use_id.clone(),
+            LanguageModelToolResult {
+                tool_use_id: tool_use_id.clone(),
+                tool_name: "fetch".into(),
+                is_error: false,
+                content: vec![
+                    LanguageModelToolResultContent::Text(text.into()),
+                    LanguageModelToolResultContent::Image(LanguageModelImage {
+                        source: id.to_string().into(),
+                    }),
+                ],
+                output: Some(json!({ "id": id })),
+            },
+        );
+        Arc::new(Message::Agent(AgentMessage {
+            content: vec![AgentMessageContent::ToolUse(LanguageModelToolUse {
+                id: tool_use_id,
+                name: "fetch".into(),
+                raw_input: "{}".to_string(),
+                input: language_model::LanguageModelToolUseInput::Json(json!({})),
+                is_input_complete: true,
+                thought_signature: None,
+            })],
+            tool_results,
+            reasoning_details: None,
+        }))
+    }
+
+    #[test]
+    fn test_tool_result_raw_request_keeps_full_content() {
+        let model = FakeLanguageModel::default();
+        model.set_max_token_count(1_000);
+        model.set_max_output_tokens(Some(200));
+        let content_budget =
+            tool_result_text_byte_budget(&model) - TOOL_RESULT_TRUNCATION_NOTICE.len();
+        let mut oversized = "x".repeat(content_budget - 1);
+        oversized.push('\u{1f44b}');
+        oversized.push_str(&"x".repeat(3_276_412 - oversized.len()));
+        assert_eq!(oversized.len(), 3_276_412);
+
+        let message = tool_message("tool-1", oversized.clone());
+        let request = message.to_request();
+        let [MessageContent::ToolResult(result)] = &request[1].content[..] else {
+            panic!("expected one tool result");
+        };
+        assert_eq!(result.tool_use_id, LanguageModelToolUseId::from("tool-1"));
+        assert_eq!(result.text_contents(), oversized);
+
+        let mut bounded_request = request.clone();
+        truncate_tool_results_for_model(&mut bounded_request, &model).unwrap();
+        let [MessageContent::ToolResult(result)] = &bounded_request[1].content[..] else {
+            panic!("expected one tool result");
+        };
+        assert_eq!(
+            result.text_contents().len(),
+            tool_result_text_byte_budget(&model) - 1
+        );
+        assert!(
+            result
+                .text_contents()
+                .ends_with(TOOL_RESULT_TRUNCATION_NOTICE)
+        );
+        assert!(
+            result
+                .text_contents()
+                .starts_with(&"x".repeat(content_budget - 1))
+        );
+        assert_eq!(result.output, Some(json!({ "id": "tool-1" })));
+        assert!(
+            result
+                .content
+                .contains(&LanguageModelToolResultContent::Image(LanguageModelImage {
+                    source: "tool-1".into()
+                }))
+        );
+        assert_eq!(message.to_request(), request);
+    }
+
+    #[test]
+    fn test_tool_result_request_budget_is_model_aware_and_newest_first() {
+        let messages = vec![
+            tool_message("old", format!("\u{1f44b}{}", "o".repeat(496))),
+            tool_message("new", "n".repeat(500)),
+        ];
+        let raw_messages = messages
+            .iter()
+            .flat_map(|message| message.to_request())
+            .collect::<Vec<_>>();
+
+        let small_model = FakeLanguageModel::default();
+        small_model.set_max_token_count(1_000);
+        small_model.set_max_output_tokens(Some(200));
+        assert_eq!(tool_result_text_byte_budget(&small_model), 400);
+        let mut small_request = raw_messages.clone();
+        truncate_tool_results_for_model(&mut small_request, &small_model).unwrap();
+
+        let mut unchanged = tool_message("small", "small result".into()).to_request();
+        let original = unchanged.clone();
+        truncate_tool_results_for_model(&mut unchanged, &small_model).unwrap();
+        assert_eq!(unchanged, original);
+
+        let large_model = FakeLanguageModel::default();
+        large_model.set_max_token_count(2_000);
+        large_model.set_max_output_tokens(Some(200));
+        assert_eq!(tool_result_text_byte_budget(&large_model), 900);
+        let mut large_request = raw_messages.clone();
+        truncate_tool_results_for_model(&mut large_request, &large_model).unwrap();
+
+        let result_texts = |request: &[LanguageModelRequestMessage]| {
+            request
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|content| match content {
+                    MessageContent::ToolResult(result) => Some(result.text_contents()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let small_texts = result_texts(&small_request);
+        let large_texts = result_texts(&large_request);
+        assert_eq!(small_texts.iter().map(String::len).sum::<usize>(), 400);
+        assert_eq!(large_texts.iter().map(String::len).sum::<usize>(), 900);
+        assert_eq!(large_texts[1], "n".repeat(500));
+        assert!(small_texts[0].ends_with(TOOL_RESULT_TRUNCATION_NOTICE));
+        assert!(small_texts[1].ends_with(TOOL_RESULT_TRUNCATION_NOTICE));
+        assert!(large_texts[0].ends_with(TOOL_RESULT_TRUNCATION_NOTICE));
+        assert_eq!(
+            result_texts(&raw_messages),
+            vec![format!("\u{1f44b}{}", "o".repeat(496)), "n".repeat(500)]
+        );
+
+        let tiny_model = FakeLanguageModel::default();
+        tiny_model.set_max_token_count(200);
+        tiny_model.set_max_output_tokens(Some(0));
+        let mut tiny_request = (0..10)
+            .flat_map(|ix| tool_message(&format!("tiny-{ix}"), "x".repeat(11)).to_request())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            truncate_tool_results_for_model(&mut tiny_request, &tiny_model),
+            Err(LanguageModelCompletionError::PromptTooLarge { .. })
+        ));
+    }
+
+    #[gpui::test]
+    async fn test_turn_request_uses_selected_model_tool_result_budget(cx: &mut TestAppContext) {
+        let (thread, _event_stream) = setup_thread_for_test(cx).await;
+        let model = Arc::new(FakeLanguageModel::default());
+        model.set_max_token_count(1_000);
+        model.set_max_output_tokens(Some(200));
+
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.set_model(model.clone(), cx);
+                thread
+                    .messages
+                    .push(user_text_message(ClientUserMessageId::new(), "old user"));
+                thread.messages.push(tool_message("fetch", "x".repeat(500)));
+            });
+        });
+        let _events = cx
+            .update(|cx| {
+                thread.update(cx, |thread, cx| {
+                    thread.send(ClientUserMessageId::new(), vec!["new prompt"], cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let request = model.pending_completions().pop().unwrap();
+        let tool_result = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|content| match content {
+                MessageContent::ToolResult(result) => Some(result),
+                _ => None,
+            })
+            .expect("tool result should be included in turn request");
+        assert_eq!(tool_result.text_contents().len(), 400);
+        assert!(
+            tool_result
+                .text_contents()
+                .ends_with(TOOL_RESULT_TRUNCATION_NOTICE)
+        );
+        thread.read_with(cx, |thread, _cx| {
+            let Message::Agent(message) = &*thread.messages[1] else {
+                panic!("expected stored agent message");
+            };
+            assert_eq!(
+                message.tool_results[&LanguageModelToolUseId::from("fetch")]
+                    .text_contents()
+                    .len(),
+                500
+            );
+        });
+    }
+
     fn user_text_message(id: ClientUserMessageId, text: &str) -> Arc<Message> {
         Arc::new(Message::User(UserMessage {
             id,
@@ -7529,6 +7837,8 @@ mod tests {
         let (thread, _event_stream) = setup_thread_for_test(cx).await;
         let thread_model = Arc::new(FakeLanguageModel::default());
         let compaction_model = Arc::new(FakeLanguageModel::default());
+        compaction_model.set_max_token_count(1_000);
+        compaction_model.set_max_output_tokens(Some(200));
 
         cx.update(|cx| {
             thread.update(cx, |thread, cx| {
@@ -7536,6 +7846,7 @@ mod tests {
                 thread
                     .messages
                     .push(user_text_message(ClientUserMessageId::new(), "old user"));
+                thread.messages.push(tool_message("fetch", "x".repeat(500)));
                 thread.messages.push(agent_text_message("old assistant"));
             });
             set_registry_compaction_model(cx, Some(compaction_model.clone()));
@@ -7562,6 +7873,21 @@ mod tests {
         assert_eq!(
             request.intent,
             Some(CompletionIntent::ThreadContextSummarization)
+        );
+        let tool_result = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|content| match content {
+                MessageContent::ToolResult(result) => Some(result),
+                _ => None,
+            })
+            .expect("tool result should be included in compaction request");
+        assert_eq!(tool_result.text_contents().len(), 400);
+        assert!(
+            tool_result
+                .text_contents()
+                .ends_with(TOOL_RESULT_TRUNCATION_NOTICE)
         );
 
         thread.read_with(cx, |thread, _cx| {
