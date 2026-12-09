@@ -705,6 +705,9 @@ pub struct AcpSession {
     // what it was given to detect servers added or removed mid-session.
     directories: SessionDirectories,
     mcp_servers: Vec<acp::McpServer>,
+    // Held here because `prompt` runs while the thread is being updated, so
+    // the thread cannot be read to find its project.
+    project: WeakEntity<Project>,
 }
 
 pub struct AcpSessionList {
@@ -1430,8 +1433,8 @@ impl AcpConnection {
         }
         let sessions = self.sessions.borrow();
         let session = sessions.get(session_id)?;
-        let thread = session.thread.upgrade()?;
-        let mcp_servers = mcp_servers_for_project(thread.read(cx).project(), cx);
+        let project = session.project.upgrade()?;
+        let mcp_servers = mcp_servers_for_project(&project, cx);
         let as_json = |servers: &[acp::McpServer]| serde_json::to_value(servers).ok();
         if as_json(&mcp_servers) == as_json(&session.mcp_servers) {
             return None;
@@ -1513,6 +1516,7 @@ impl AcpConnection {
                     let _slot_guard = slot_guard;
                     prev_chain.await;
 
+                    let weak_project = project.downgrade();
                     let action_log = cx.new(|_| ActionLog::new(project.clone()));
                     let thread: Entity<AcpThread> = cx.new(|cx| {
                         AcpThread::new(
@@ -1546,6 +1550,7 @@ impl AcpConnection {
                             ref_count: 1,
                             directories: directories.clone(),
                             mcp_servers,
+                            project: weak_project,
                         },
                     );
 
@@ -1999,6 +2004,7 @@ impl AgentConnection for AcpConnection {
                 self.apply_default_config_options(&response.session_id, config_opts, cx);
             }
 
+            let weak_project = project.downgrade();
             let action_log = cx.new(|_| ActionLog::new(project.clone()));
             let thread: Entity<AcpThread> = cx.new(|cx| {
                 AcpThread::new(
@@ -2029,6 +2035,7 @@ impl AgentConnection for AcpConnection {
                     ref_count: 1,
                     directories,
                     mcp_servers,
+                    project: weak_project,
                 },
             );
 
