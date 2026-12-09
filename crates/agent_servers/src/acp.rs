@@ -701,6 +701,10 @@ pub struct AcpSession {
     pending_steer_updates: Option<Vec<acp::SessionNotification>>,
     steer_released: Option<watch::Receiver<()>>,
     ref_count: usize,
+    // The agent receives MCP servers only when a session is opened, so keep
+    // what it was given to detect servers added or removed mid-session.
+    directories: SessionDirectories,
+    mcp_servers: Vec<acp::McpServer>,
 }
 
 pub struct AcpSessionList {
@@ -1413,6 +1417,32 @@ impl AcpConnection {
         }
     }
 
+    /// Returns the `session/resume` request that hands a live session the
+    /// project's current MCP servers, when they changed since it was opened.
+    /// Resume rather than load: load replays the history into the thread.
+    fn mcp_resync_request(
+        &self,
+        session_id: &acp::SessionId,
+        cx: &App,
+    ) -> Option<(acp::ResumeSessionRequest, Vec<acp::McpServer>)> {
+        if !self.supports_resume_session() {
+            return None;
+        }
+        let sessions = self.sessions.borrow();
+        let session = sessions.get(session_id)?;
+        let thread = session.thread.upgrade()?;
+        let mcp_servers = mcp_servers_for_project(thread.read(cx).project(), cx);
+        let as_json = |servers: &[acp::McpServer]| serde_json::to_value(servers).ok();
+        if as_json(&mcp_servers) == as_json(&session.mcp_servers) {
+            return None;
+        }
+        let request = session
+            .directories
+            .clone()
+            .into_resume_session_request(session_id.clone(), mcp_servers.clone());
+        Some((request, mcp_servers))
+    }
+
     fn session_directories_from_work_dirs(
         &self,
         work_dirs: &PathList,
@@ -1461,6 +1491,7 @@ impl AcpConnection {
             Ok(directories) => directories,
             Err(error) => return Task::ready(Err(error)),
         };
+        let mcp_servers = mcp_servers_for_project(&project, cx);
 
         let (prev_chain, slot_guard) = self.acquire_session_creation_slot(
             cx,
@@ -1513,6 +1544,8 @@ impl AcpConnection {
                             pending_steer_updates: None,
                             steer_released: None,
                             ref_count: 1,
+                            directories: directories.clone(),
+                            mcp_servers,
                         },
                     );
 
@@ -1901,7 +1934,11 @@ impl AgentConnection for AcpConnection {
 
             let response = self
                 .connection
-                .send_request(directories.into_new_session_request(mcp_servers))
+                .send_request(
+                    directories
+                        .clone()
+                        .into_new_session_request(mcp_servers.clone()),
+                )
                 .block_task()
             .await
             .map_err(map_acp_error)?;
@@ -1990,6 +2027,8 @@ impl AgentConnection for AcpConnection {
                     pending_steer_updates: None,
                     steer_released: None,
                     ref_count: 1,
+                    directories,
+                    mcp_servers,
                 },
             );
 
@@ -2273,7 +2312,24 @@ impl AgentConnection for AcpConnection {
         let conn = self.connection.clone();
         let sessions = self.sessions.clone();
         let session_id = params.session_id.clone();
+        let mcp_resync = self.mcp_resync_request(&session_id, cx);
         cx.foreground_executor().spawn(async move {
+            if let Some((request, mcp_servers)) = mcp_resync {
+                // Failing the user's turn over a hot-plugged MCP would be worse
+                // than running it with the previous set; the stored set stays
+                // stale, so the next turn retries.
+                match conn.send_request(request).block_task().await {
+                    Ok(_) => {
+                        log::info!("Resumed ACP session {session_id} with updated MCP servers");
+                        if let Some(session) = sessions.borrow_mut().get_mut(&session_id) {
+                            session.mcp_servers = mcp_servers;
+                        }
+                    }
+                    Err(error) => log::error!(
+                        "Failed to resume ACP session {session_id} with updated MCP servers: {error:?}"
+                    ),
+                }
+            }
             let result = conn.send_request(params).block_task().await;
             let steer_released = sessions
                 .borrow()

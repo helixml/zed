@@ -3111,6 +3111,25 @@ pub fn setup_thread_handler(
     })
     .detach();
 
+    let (add_worktree_tx, mut add_worktree_rx) =
+        mpsc::unbounded_channel::<crate::AddWorktreeRequest>();
+    crate::init_add_worktree_callback(add_worktree_tx);
+    let project_for_add_worktree = project.clone();
+    cx.spawn(async move |cx| {
+        while let Some(request) = add_worktree_rx.recv().await {
+            let task = project_for_add_worktree.update(cx, |project, cx| {
+                project.find_or_create_worktree(&request.path, true, cx)
+            });
+            match task.await {
+                Ok(_) => log::info!("[THREAD_SERVICE] Added worktree {}", request.path),
+                Err(error) => {
+                    log::error!("[THREAD_SERVICE] Failed to add worktree {}: {error:#}", request.path)
+                }
+            }
+        }
+    })
+    .detach();
+
     // Spawn dedicated cancel task — runs independently of the callback_rx loop so it
     // can cancel a running turn even while callback_rx.recv().await is blocked.
     let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<crate::CancelThreadRequest>();
