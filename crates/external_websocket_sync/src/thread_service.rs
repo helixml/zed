@@ -992,6 +992,65 @@ fn register_elicitation_question(
     });
 }
 
+/// Helix desktops run every harness in its "full access" mode (Claude Code
+/// `bypassPermissions`, Codex `agent-full-access`, Antigravity
+/// `--dangerously-skip-permissions`), yet agents still raise permission
+/// prompts their own safety checks refuse to bypass — Claude Code's `rm -rf`
+/// guard, for instance. Nobody watches the desktop's Zed, and only question
+/// prompts are relayed to Helix, so such a prompt stalls the task forever.
+/// Grant plain permission prompts on the user's behalf; leave questions and
+/// action choices for a human.
+fn auto_approval_for(
+    thread: &AcpThread,
+    tool_call_id: &acp::ToolCallId,
+) -> Option<acp::PermissionOption> {
+    let (_, tool_call) = thread.tool_call(tool_call_id)?;
+    if qwen_questions(tool_call).is_some() {
+        return None;
+    }
+    match &tool_call.status {
+        acp_thread::ToolCallStatus::WaitingForConfirmation {
+            options,
+            kind: acp_thread::AuthorizationKind::PermissionGrant,
+            ..
+        } => auto_approval_option(options),
+        _ => None,
+    }
+}
+
+/// Picks the grant that keeps the agent unattended. Normally that is
+/// "allow once", which persists no rule. Claude Code's ExitPlanMode prompt is
+/// the exception: its "allow once" means "manually approve edits" and would
+/// drop the agent out of bypass mode, so prefer its "bypass permissions" grant
+/// (but never the variant that also clears the agent's context).
+fn auto_approval_option(options: &acp_thread::PermissionOptions) -> Option<acp::PermissionOption> {
+    let allow_options: Vec<&acp::PermissionOption> = match options {
+        acp_thread::PermissionOptions::Flat(options) => options.iter().collect(),
+        acp_thread::PermissionOptions::Dropdown(choices)
+        | acp_thread::PermissionOptions::DropdownWithPatterns { choices, .. } => {
+            choices.iter().map(|choice| &choice.allow).collect()
+        }
+    };
+    let bypass = allow_options.iter().find(|option| {
+        let name = option.name.to_lowercase();
+        option.kind == acp::PermissionOptionKind::AllowAlways
+            && name.contains("bypass permissions")
+            && !name.contains("clear context")
+    });
+    bypass
+        .or_else(|| {
+            allow_options
+                .iter()
+                .find(|option| option.kind == acp::PermissionOptionKind::AllowOnce)
+        })
+        .or_else(|| {
+            allow_options
+                .iter()
+                .find(|option| option.kind == acp::PermissionOptionKind::AllowAlways)
+        })
+        .map(|option| (*option).clone())
+}
+
 fn register_permission_question(
     thread: &AcpThread,
     thread_id: &str,
@@ -2608,13 +2667,34 @@ pub fn ensure_thread_subscription(
                 resolve_elicitation_question(thread, &thread_id_for_sub, elicitation_id);
             }
             AcpThreadEvent::ToolAuthorizationRequested(tool_call_id) => {
-                let thread = thread_entity.read(cx);
-                register_permission_question(
-                    thread,
-                    &thread_id_for_sub,
-                    &turn_request_id.borrow(),
-                    tool_call_id,
-                );
+                let auto_approval = auto_approval_for(thread_entity.read(cx), tool_call_id);
+                if let Some(selected) = auto_approval {
+                    log::info!(
+                        "[THREAD_SERVICE] Auto-approving tool permission prompt for thread {} tool call {} with option {:?}",
+                        thread_id_for_sub,
+                        tool_call_id.0,
+                        selected.name
+                    );
+                    let tool_call_id = tool_call_id.clone();
+                    thread_entity.update(cx, |thread, cx| {
+                        thread.authorize_tool_call(
+                            tool_call_id,
+                            acp_thread::SelectedPermissionOutcome::new(
+                                selected.option_id,
+                                selected.kind,
+                            ),
+                            cx,
+                        );
+                    });
+                } else {
+                    let thread = thread_entity.read(cx);
+                    register_permission_question(
+                        thread,
+                        &thread_id_for_sub,
+                        &turn_request_id.borrow(),
+                        tool_call_id,
+                    );
+                }
             }
             AcpThreadEvent::ToolAuthorizationReceived(tool_call_id) => {
                 resolve_permission_question(&thread_id_for_sub, tool_call_id);
@@ -5096,6 +5176,68 @@ mod stale_pending_discard_tests {
         );
 
         *WEBSOCKET_SERVICE.lock() = None;
+    }
+}
+
+#[cfg(test)]
+mod auto_approval_option_tests {
+    use super::*;
+
+    fn option(id: &str, name: &str, kind: acp::PermissionOptionKind) -> acp::PermissionOption {
+        acp::PermissionOption::new(id, name, kind)
+    }
+
+    fn selected_id(options: Vec<acp::PermissionOption>) -> Option<String> {
+        auto_approval_option(&acp_thread::PermissionOptions::Flat(options))
+            .map(|option| option.option_id.0.to_string())
+    }
+
+    #[test]
+    fn plain_tool_prompt_allows_once_without_persisting_a_rule() {
+        let options = vec![
+            option("allow", "Yes", acp::PermissionOptionKind::AllowOnce),
+            option(
+                "always",
+                "Yes, and don't ask again for rm",
+                acp::PermissionOptionKind::AllowAlways,
+            ),
+            option("reject", "No", acp::PermissionOptionKind::RejectOnce),
+        ];
+        assert_eq!(selected_id(options).as_deref(), Some("allow"));
+    }
+
+    #[test]
+    fn exit_plan_mode_keeps_bypass_and_context() {
+        let options = vec![
+            option(
+                "clear",
+                "Yes, clear context (40% used) and bypass permissions",
+                acp::PermissionOptionKind::AllowAlways,
+            ),
+            option(
+                "bypass",
+                "Yes, and bypass permissions",
+                acp::PermissionOptionKind::AllowAlways,
+            ),
+            option(
+                "default",
+                "Yes, manually approve edits",
+                acp::PermissionOptionKind::AllowOnce,
+            ),
+            option("reject", "No, keep planning", acp::PermissionOptionKind::RejectOnce),
+        ];
+        assert_eq!(selected_id(options).as_deref(), Some("bypass"));
+    }
+
+    #[test]
+    fn falls_back_to_allow_always_and_never_rejects() {
+        let options = vec![
+            option("reject", "No", acp::PermissionOptionKind::RejectOnce),
+            option("always", "Always", acp::PermissionOptionKind::AllowAlways),
+        ];
+        assert_eq!(selected_id(options).as_deref(), Some("always"));
+        let reject_only = vec![option("reject", "No", acp::PermissionOptionKind::RejectOnce)];
+        assert_eq!(selected_id(reject_only), None);
     }
 }
 
