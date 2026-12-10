@@ -576,6 +576,17 @@ pub struct CloseThreadRequest {
 static GLOBAL_CLOSE_THREAD_CALLBACK: parking_lot::Mutex<Option<mpsc::UnboundedSender<CloseThreadRequest>>> =
     parking_lot::Mutex::new(None);
 
+/// Request to open a directory as a visible worktree. Helix sends it after
+/// cloning a repo that was attached to the project mid-session.
+#[derive(Clone, Debug)]
+pub struct AddWorktreeRequest {
+    pub path: String,
+}
+
+static GLOBAL_ADD_WORKTREE_CALLBACK: parking_lot::Mutex<
+    Option<mpsc::UnboundedSender<AddWorktreeRequest>>,
+> = parking_lot::Mutex::new(None);
+
 /// Pending UI state queries that arrived before AgentPanel was ready
 static PENDING_UI_STATE_QUERIES: parking_lot::Mutex<Vec<UiStateQueryRequest>> =
     parking_lot::Mutex::new(Vec::new());
@@ -1151,6 +1162,20 @@ pub fn request_thread_close(acp_thread_id: String) -> Result<()> {
 pub fn init_close_thread_callback(sender: mpsc::UnboundedSender<CloseThreadRequest>) {
     log::info!("🔧 [CLOSE] init_close_thread_callback() called - registering global callback");
     *GLOBAL_CLOSE_THREAD_CALLBACK.lock() = Some(sender);
+}
+
+pub fn request_add_worktree(path: String) -> Result<()> {
+    let sender = GLOBAL_ADD_WORKTREE_CALLBACK.lock().clone();
+    let Some(sender) = sender else {
+        return Err(anyhow::anyhow!("add_worktree handler is not initialized"));
+    };
+    sender
+        .send(AddWorktreeRequest { path })
+        .map_err(|_| anyhow::anyhow!("Failed to send add_worktree request"))
+}
+
+pub fn init_add_worktree_callback(sender: mpsc::UnboundedSender<AddWorktreeRequest>) {
+    *GLOBAL_ADD_WORKTREE_CALLBACK.lock() = Some(sender);
 }
 
 pub fn request_question_command(request: QuestionCommandRequest) -> Result<()> {

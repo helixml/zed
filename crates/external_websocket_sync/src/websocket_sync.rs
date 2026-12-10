@@ -440,6 +440,7 @@ impl WebSocketSync {
             "query_ui_state" => Self::handle_query_ui_state(command.data).await,
             "cancel_current_turn" => Self::handle_cancel_current_turn(command.data).await,
             "close_thread" => Self::handle_close_thread(command.data).await,
+            "add_worktree" => Self::handle_add_worktree(command.data).await,
             "respond_question" => Self::handle_respond_question(command.data).await,
             "cancel_question" => Self::handle_cancel_question(command.data).await,
             // Handled by the connection loop, which owns agent_ready.
@@ -644,6 +645,17 @@ impl WebSocketSync {
             .to_string();
         log::info!("[WEBSOCKET-IN] Processing close_thread: acp_thread_id={}", acp_thread_id);
         crate::request_thread_close(acp_thread_id)
+    }
+
+    async fn handle_add_worktree(data: serde_json::Value) -> Result<()> {
+        let path = data
+            .get("path")
+            .and_then(|v| v.as_str())
+            .filter(|path| !path.is_empty())
+            .context("add_worktree requires path")?
+            .to_string();
+        log::info!("[WEBSOCKET-IN] Processing add_worktree: path={}", path);
+        crate::request_add_worktree(path)
     }
 
     /// Send event to external system
