@@ -194,7 +194,11 @@ func handle(req request) {
 			respond(req.ID, map[string]interface{}{"outcome": "promptRequired", "reason": "noRunningTurn"})
 			return
 		}
-		// Reply first, then publish immediately to exercise the host's response/update race.
+		// Output the running turn produced before the agent accepted the steer
+		// belongs to the steered-from turn; a real agent keeps streaming while
+		// the steering request is in flight.
+		publishText(sessionID, preSteerOutput)
+		// Reply, then publish immediately to exercise the host's response/update race.
 		respond(req.ID, map[string]interface{}{"outcome": "injected"})
 		steer <- text
 	case "session/cancel":
@@ -300,6 +304,10 @@ func runLifecyclePrompt(req request) {
 // steeredReply is what the scripted agent answers a steered message with, so
 // the suite can tell the steer's output landed in the steer's interaction.
 const steeredReply = "steer acknowledged"
+
+// preSteerOutput is published by the running turn while a steering request is
+// in flight, before the agent answers it.
+const preSteerOutput = "output before the steer was accepted. "
 
 // streamTurn publishes chunks text chunks gap apart and returns the ACP stop
 // reason: "cancelled" as soon as cancel closes, "end_turn" otherwise. A steered

@@ -29,6 +29,7 @@ use settings::{AgentConfigOptionValue, SettingsStore};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{any::Any, cell::RefCell, collections::VecDeque};
 use task::{Shell, ShellBuilder, SpawnInTerminal};
@@ -402,6 +403,37 @@ where
     handler: fn(Notif, &mut AsyncApp, &ClientContext),
 }
 
+/// Runs at the steering response's place in the dispatch queue: every update
+/// queued before it was sent by the running turn and has been applied there.
+/// An accepted steer holds later updates until the steered entry is in place.
+struct SteerResponseForegroundWork {
+    session_id: acp::SessionId,
+    response: Result<RawSteeringResponse, acp::Error>,
+    response_tx: futures::channel::oneshot::Sender<Result<RawSteeringResponse, acp::Error>>,
+    /// Set once this steer's updates have been released (it timed out or its
+    /// handle was dropped). A response arriving after that must not hold
+    /// updates: nothing would release them, and a later steer's buffer is not
+    /// this response's to start.
+    released: Arc<AtomicBool>,
+}
+
+impl ForegroundWorkItem for SteerResponseForegroundWork {
+    fn run(self: Box<Self>, _cx: &mut AsyncApp, ctx: &ClientContext) {
+        let injected = matches!(&self.response, Ok(response) if response.outcome == "injected");
+        if injected
+            && !self.released.load(Ordering::SeqCst)
+            && let Some(session) = ctx.sessions.borrow_mut().get_mut(&self.session_id)
+        {
+            session.pending_steer_updates = Some(Vec::new());
+        }
+        self.response_tx.send(self.response).ok();
+    }
+
+    fn reject(self: Box<Self>) {
+        self.response_tx.send(self.response).ok();
+    }
+}
+
 struct ReleaseSteerForegroundWork {
     session_id: acp::SessionId,
     release: watch::Sender<()>,
@@ -487,11 +519,13 @@ struct AcpSessionSteer {
     sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
     release: RefCell<Option<watch::Sender<()>>>,
+    released: RefCell<Arc<AtomicBool>>,
 }
 
 impl AcpSessionSteer {
     fn queue_update_flush(&self) -> Option<watch::Receiver<()>> {
         let release = self.release.borrow_mut().take()?;
+        self.released.borrow().store(true, Ordering::SeqCst);
         let completed = release.receiver();
         let work: ForegroundWork = Box::new(ReleaseSteerForegroundWork {
             session_id: self.session_id.clone(),
@@ -516,8 +550,9 @@ impl acp_thread::AgentSessionSteer for AcpSessionSteer {
     ) -> Task<Result<acp_thread::SteerOutcome>> {
         let (release, released) = watch::channel(());
         *self.release.borrow_mut() = Some(release);
+        let steer_released_flag = Arc::new(AtomicBool::new(false));
+        *self.released.borrow_mut() = steer_released_flag.clone();
         if let Some(session) = self.sessions.borrow_mut().get_mut(&self.session_id) {
-            session.pending_steer_updates = Some(Vec::new());
             session.steer_released = Some(released);
         }
         // `promptRequired`: an idle session must not start a detached turn
@@ -531,9 +566,32 @@ impl acp_thread::AgentSessionSteer for AcpSessionSteer {
             prompt,
             meta: Some(meta),
         };
-        let connection = self.connection.clone();
+        // The response is handled at its place in the agent's message stream:
+        // the running turn keeps streaming while the request is in flight, and
+        // only what the agent sends after accepting the steer belongs to it.
+        let (response_tx, response_rx) = futures::channel::oneshot::channel();
+        let session_id = self.session_id.clone();
+        let dispatch_tx = self.dispatch_tx.clone();
+        let registered = self
+            .connection
+            .send_request(request)
+            .on_receiving_result(async move |response| {
+                let work: ForegroundWork = Box::new(SteerResponseForegroundWork {
+                    session_id,
+                    response,
+                    response_tx,
+                    released: steer_released_flag,
+                });
+                if let Err(error) = dispatch_tx.unbounded_send(work) {
+                    error.into_inner().reject();
+                }
+                Ok(())
+            });
         cx.foreground_executor().spawn(async move {
-            let response = connection.send_request(request).block_task().await?;
+            registered?;
+            let response = response_rx
+                .await
+                .map_err(|_| anyhow!("steering response was dropped"))??;
             match response.outcome.as_str() {
                 "injected" => Ok(acp_thread::SteerOutcome::Injected),
                 "promptRequired" => Ok(acp_thread::SteerOutcome::NoRunningTurn),
@@ -2417,6 +2475,7 @@ impl AgentConnection for AcpConnection {
             sessions: self.sessions.clone(),
             dispatch_tx: self.dispatch_tx.clone(),
             release: RefCell::new(None),
+            released: RefCell::new(Arc::new(AtomicBool::new(false))),
         }))
     }
 
@@ -3114,7 +3173,9 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use acp_thread::AgentSessionSteer as _;
 
     use super::*;
     use feature_flags::FeatureFlag as _;
@@ -4148,6 +4209,7 @@ mod tests {
             .await
             .expect("failed to receive ACP connection");
         let sessions = Rc::new(RefCell::new(HashMap::default()));
+        let (dispatch_tx, _dispatch_rx) = mpsc::unbounded::<ForegroundWork>();
 
         let connection = cx.update(|cx| {
             let request_elicitations = cx.new(|_| ElicitationStore::default());
@@ -4281,6 +4343,7 @@ mod tests {
         Arc<AtomicUsize>,
         Arc<std::sync::Mutex<Vec<acp::SessionUpdate>>>,
         Arc<std::sync::Mutex<Option<async_channel::Receiver<()>>>>,
+        Arc<std::sync::Mutex<Option<async_channel::Receiver<()>>>>,
         Task<anyhow::Result<()>>,
     ) {
         cx.update(|cx| {
@@ -4297,6 +4360,8 @@ mod tests {
         let load_session_updates: Arc<std::sync::Mutex<Vec<acp::SessionUpdate>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let load_session_gate: Arc<std::sync::Mutex<Option<async_channel::Receiver<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let steer_gate: Arc<std::sync::Mutex<Option<async_channel::Receiver<()>>>> =
             Arc::new(std::sync::Mutex::new(None));
 
         let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
@@ -4393,6 +4458,32 @@ mod tests {
                 },
                 agent_client_protocol::on_receive_request!(),
             )
+            .on_receive_request(
+                {
+                    let steer_gate = steer_gate.clone();
+                    async move |req: RawSteeringRequest, responder, cx| {
+                        // If a gate was installed, park on it before answering so
+                        // tests can act while the steering request is in flight.
+                        let gate = steer_gate
+                            .lock()
+                            .expect("steer_gate mutex poisoned")
+                            .take();
+                        if let Some(gate) = gate {
+                            gate.recv().await.ok();
+                        }
+                        responder.respond(RawSteeringResponse {
+                            outcome: "injected".to_string(),
+                        })?;
+                        cx.send_notification(acp::SessionNotification::new(
+                            req.session_id,
+                            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                                "steered reply".into(),
+                            )),
+                        ))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
             .on_receive_notification(
                 async move |_notif: acp::CancelNotification, _cx| Ok(()),
                 agent_client_protocol::on_receive_notification!(),
@@ -4478,8 +4569,102 @@ mod tests {
             close_count,
             load_session_updates,
             load_session_gate,
+            steer_gate,
             keep_agent_alive,
         )
+    }
+
+    fn steer_for(connection: &AcpConnection, session_id: &acp::SessionId) -> AcpSessionSteer {
+        AcpSessionSteer {
+            session_id: session_id.clone(),
+            connection: connection.connection.clone(),
+            sessions: connection.sessions.clone(),
+            dispatch_tx: connection.dispatch_tx.clone(),
+            release: RefCell::new(None),
+            released: RefCell::new(Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    #[gpui::test]
+    async fn test_injected_steer_holds_updates_until_released(cx: &mut gpui::TestAppContext) {
+        let (connection, project, _, _, _, _, _steer_gate, _keep_agent_alive) =
+            connect_fake_agent(cx).await;
+        let session_id = acp::SessionId::new("session-1");
+        let work_dirs = util::path_list::PathList::new(&[std::path::Path::new("/a")]);
+        let thread = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session(session_id.clone(), project.clone(), work_dirs, None, cx)
+            })
+            .await
+            .expect("load failed");
+
+        let steer = steer_for(&connection, &session_id);
+        let outcome = cx
+            .update(|cx| steer.run(vec!["steer".into()], cx))
+            .await
+            .expect("steer failed");
+        assert!(matches!(outcome, acp_thread::SteerOutcome::Injected));
+        cx.run_until_parked();
+        assert!(
+            !thread.read_with(cx, |thread, cx| thread.to_markdown(cx).contains("steered reply")),
+            "updates after an injected steer wait for the steered entry"
+        );
+
+        cx.update(|cx| steer.flush_updates(cx)).await;
+        cx.run_until_parked();
+        assert!(
+            thread.read_with(cx, |thread, cx| thread.to_markdown(cx).contains("steered reply")),
+            "released updates reach the thread"
+        );
+        assert!(
+            connection.sessions.borrow()[&session_id]
+                .pending_steer_updates
+                .is_none()
+        );
+    }
+
+    // Regression test: the host stops waiting for a steering response (timeout
+    // or dropped handle) and releases updates. A late `injected` answer must not
+    // start holding updates again, since no release would ever follow.
+    #[gpui::test]
+    async fn test_late_injected_steer_does_not_hold_updates(cx: &mut gpui::TestAppContext) {
+        let (connection, project, _, _, _, _, steer_gate, _keep_agent_alive) =
+            connect_fake_agent(cx).await;
+        let session_id = acp::SessionId::new("session-1");
+        let work_dirs = util::path_list::PathList::new(&[std::path::Path::new("/a")]);
+        let thread = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session(session_id.clone(), project.clone(), work_dirs, None, cx)
+            })
+            .await
+            .expect("load failed");
+
+        let (gate_tx, gate_rx) = async_channel::bounded(1);
+        *steer_gate.lock().expect("steer_gate mutex poisoned") = Some(gate_rx);
+        let steer = steer_for(&connection, &session_id);
+        let outcome = cx.update(|cx| steer.run(vec!["steer".into()], cx));
+        cx.run_until_parked();
+
+        cx.update(|cx| steer.flush_updates(cx)).await;
+        gate_tx.send(()).await.expect("steer gate closed");
+        let outcome = outcome.await.expect("steer failed");
+        assert!(matches!(outcome, acp_thread::SteerOutcome::Injected));
+        cx.run_until_parked();
+
+        assert!(
+            connection.sessions.borrow()[&session_id]
+                .pending_steer_updates
+                .is_none(),
+            "a late injected response must not hold updates"
+        );
+        assert!(
+            thread.read_with(cx, |thread, cx| thread.to_markdown(cx).contains("steered reply")),
+            "updates after a late injected response reach the thread"
+        );
     }
 
     #[gpui::test]
@@ -4491,6 +4676,7 @@ mod tests {
             close_count,
             _load_session_updates,
             _load_session_gate,
+            _steer_gate,
             _keep_agent_alive,
         ) = connect_fake_agent(cx).await;
 
@@ -4582,6 +4768,7 @@ mod tests {
             _close_count,
             load_session_updates,
             _load_session_gate,
+            _steer_gate,
             _keep_agent_alive,
         ) = connect_fake_agent(cx).await;
 
@@ -4651,6 +4838,7 @@ mod tests {
             close_count,
             _load_session_updates,
             load_session_gate,
+            _steer_gate,
             _keep_agent_alive,
         ) = connect_fake_agent(cx).await;
 
@@ -4749,6 +4937,7 @@ mod tests {
             close_count,
             _load_session_updates,
             load_session_gate,
+            _steer_gate,
             _keep_agent_alive,
         ) = connect_fake_agent(cx).await;
 
@@ -4858,6 +5047,7 @@ mod tests {
             _close_count,
             _load_session_updates,
             load_session_gate,
+            _steer_gate,
             _keep_agent_alive,
         ) = connect_fake_agent(cx).await;
 
