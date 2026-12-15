@@ -402,6 +402,31 @@ where
     handler: fn(Notif, &mut AsyncApp, &ClientContext),
 }
 
+/// Runs at the steering response's place in the dispatch queue: every update
+/// queued before it was sent by the running turn and has been applied there.
+/// An accepted steer holds later updates until the steered entry is in place.
+struct SteerResponseForegroundWork {
+    session_id: acp::SessionId,
+    response: Result<RawSteeringResponse, acp::Error>,
+    response_tx: futures::channel::oneshot::Sender<Result<RawSteeringResponse, acp::Error>>,
+}
+
+impl ForegroundWorkItem for SteerResponseForegroundWork {
+    fn run(self: Box<Self>, _cx: &mut AsyncApp, ctx: &ClientContext) {
+        let injected = matches!(&self.response, Ok(response) if response.outcome == "injected");
+        if injected
+            && let Some(session) = ctx.sessions.borrow_mut().get_mut(&self.session_id)
+        {
+            session.pending_steer_updates = Some(Vec::new());
+        }
+        self.response_tx.send(self.response).ok();
+    }
+
+    fn reject(self: Box<Self>) {
+        self.response_tx.send(self.response).ok();
+    }
+}
+
 struct ReleaseSteerForegroundWork {
     session_id: acp::SessionId,
     release: watch::Sender<()>,
@@ -517,7 +542,6 @@ impl acp_thread::AgentSessionSteer for AcpSessionSteer {
         let (release, released) = watch::channel(());
         *self.release.borrow_mut() = Some(release);
         if let Some(session) = self.sessions.borrow_mut().get_mut(&self.session_id) {
-            session.pending_steer_updates = Some(Vec::new());
             session.steer_released = Some(released);
         }
         // `promptRequired`: an idle session must not start a detached turn
@@ -531,9 +555,31 @@ impl acp_thread::AgentSessionSteer for AcpSessionSteer {
             prompt,
             meta: Some(meta),
         };
-        let connection = self.connection.clone();
+        // The response is handled at its place in the agent's message stream:
+        // the running turn keeps streaming while the request is in flight, and
+        // only what the agent sends after accepting the steer belongs to it.
+        let (response_tx, response_rx) = futures::channel::oneshot::channel();
+        let session_id = self.session_id.clone();
+        let dispatch_tx = self.dispatch_tx.clone();
+        let registered = self
+            .connection
+            .send_request(request)
+            .on_receiving_result(async move |response| {
+                let work: ForegroundWork = Box::new(SteerResponseForegroundWork {
+                    session_id,
+                    response,
+                    response_tx,
+                });
+                if let Err(error) = dispatch_tx.unbounded_send(work) {
+                    error.into_inner().reject();
+                }
+                Ok(())
+            });
         cx.foreground_executor().spawn(async move {
-            let response = connection.send_request(request).block_task().await?;
+            registered?;
+            let response = response_rx
+                .await
+                .map_err(|_| anyhow!("steering response was dropped"))??;
             match response.outcome.as_str() {
                 "injected" => Ok(acp_thread::SteerOutcome::Injected),
                 "promptRequired" => Ok(acp_thread::SteerOutcome::NoRunningTurn),

@@ -1947,6 +1947,12 @@ func (d *testDriver) runSteerPhase(sessID string) {
 		fail("steer T ended %q, want complete", state)
 	}
 
+	// Every text entry Zed streamed under S's request_id must survive in S's
+	// stored reply: the steer must not take away output S already showed.
+	if s := d.interactionByPromptID(promptS); s != nil {
+		d.checkStreamedTextKept(s, fail)
+	}
+
 	// The scripted agent answers a steer with a known phrase, so the split can
 	// be checked exactly: the reply belongs to T, not to S.
 	if agent == "lifecycle-test-agent" {
@@ -1965,6 +1971,15 @@ func (d *testDriver) runSteerPhase(sessID string) {
 			if s.ResponseMessage == "" {
 				fail("steered-from interaction S kept none of its pre-steer output")
 			}
+			// The agent published this before answering the steering request,
+			// so it is S's output even though it reached Zed mid-request.
+			const preSteerOutput = "output before the steer was accepted"
+			if !strings.Contains(s.ResponseMessage, preSteerOutput) {
+				fail("output streamed before the steer was accepted is missing from S (response %q)", truncate(s.ResponseMessage, 120))
+			}
+			if strings.Contains(t.ResponseMessage, preSteerOutput) {
+				fail("output streamed before the steer was accepted leaked into the steer interaction T")
+			}
 		}
 	}
 
@@ -1974,6 +1989,48 @@ func (d *testDriver) runSteerPhase(sessID string) {
 	d.mu.Unlock()
 	if len(failures) == 0 {
 		log.Printf("[%s] Phase 18: ✅ steer delivered without cancelling the running turn", agent)
+	}
+}
+
+// checkStreamedTextKept fails when a text entry that was streamed for the
+// interaction's request_id is missing from its stored response entries.
+func (d *testDriver) checkStreamedTextKept(in *types.Interaction, fail func(string, ...interface{})) {
+	d.mu.Lock()
+	streamed := map[string]string{}
+	for _, evt := range d.round.events {
+		if evt.EventType != "message_added" || evt.Data["request_id"] != in.ExternalAgentRequestID {
+			continue
+		}
+		if entryType, _ := evt.Data["entry_type"].(string); entryType != "text" {
+			continue
+		}
+		messageID, _ := evt.Data["message_id"].(string)
+		content, _ := evt.Data["content"].(string)
+		if strings.TrimSpace(content) != "" {
+			streamed[messageID] = content
+		}
+	}
+	d.mu.Unlock()
+
+	var stored []struct {
+		MessageID string `json:"message_id"`
+		Type      string `json:"type"`
+		Content   string `json:"content"`
+	}
+	if err := json.Unmarshal(in.ResponseEntries, &stored); err != nil && len(in.ResponseEntries) > 0 {
+		fail("interaction %s: unreadable response_entries: %v", in.ID, err)
+		return
+	}
+	kept := map[string]string{}
+	for _, entry := range stored {
+		kept[entry.MessageID] = entry.Content
+	}
+	log.Printf("Phase 18: interaction %s streamed %d text entries, stored %d entries (%d bytes response)",
+		in.ID, len(streamed), len(stored), len(in.ResponseMessage))
+	for messageID, content := range streamed {
+		if strings.TrimSpace(kept[messageID]) == "" {
+			fail("interaction %s lost streamed text entry %s (%q)", in.ID, messageID, truncate(content, 80))
+		}
 	}
 }
 
